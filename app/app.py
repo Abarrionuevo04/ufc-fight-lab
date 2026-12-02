@@ -6,12 +6,15 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import model as M   # our prediction model (app/model.py)
+
 # =====================================================================
 # PAGE SETUP
 # =====================================================================
 st.set_page_config(page_title="UFC Fight Lab", page_icon="🥊", layout="wide")
 
 DATA_PATH = Path(__file__).parent.parent / "data" / "ufc-master.csv"
+REAL_TEST_PATH = Path(__file__).parent.parent / "data" / "real_test_apr2026.csv"
 
 # UFC-style colour palette used by every chart
 UFC_RED, UFC_GOLD, UFC_GREY, UFC_BLUE, UFC_DARK_RED = "#D20A0A", "#C9A227", "#9A9AA0", "#4A90D9", "#7A0A0A"
@@ -26,7 +29,7 @@ PERIODS = ["2010-2015", "2016-2020", "2021-2026"]
 @st.cache_data
 def load_fights():
     """One row per fight (only fights with a winner)."""
-    df = pd.read_csv(DATA_PATH)
+    df = M.normalise_names(pd.read_csv(DATA_PATH))          # one name per fighter (name changes)
     df = df[df["Winner"].isin(["Red", "Blue"])].copy()
     df["date"] = pd.to_datetime(df["date"])
     df["year"] = df["date"].dt.year
@@ -161,7 +164,7 @@ st.markdown(f"""
 with st.expander("About this app"):
     st.markdown(
         "**What can this app do?** Explore 16 years of UFC fights (2010–2026), "
-        "compare fighters, and (soon) predict and simulate fights.\n\n"
+        "compare fighters, predict fights and (soon) simulate them.\n\n"
         "**How to use it?** Use the filters in the sidebar to choose the years and divisions. "
         "All charts are interactive: hover for details, zoom, or click the legend to hide series.\n\n"
         "**Data:** Ultimate UFC Dataset (github.com/shortlikeafox/ultimate_ufc_dataset)."
@@ -840,7 +843,7 @@ def fight_analyzer():
         if green_a != green_b:
             edge = A["name"] if green_a > green_b else B["name"]
             insight(f"On balance, the historical signals favour **{edge}**. This is not a prediction – "
-                    "the Predict tab (coming soon) will combine all factors in a model.")
+                    "the 🔮 **Predict** tab combines all factors in a model.")
         else:
             insight("The historical signals are balanced: on paper, this looks like an even fight.")
     else:
@@ -906,8 +909,349 @@ def fight_analyzer():
 with tab_analyzer:
     fight_analyzer()
 
+@st.cache_resource
+def load_models():
+    """Train the prediction models once (they are kept in memory)."""
+    fights = pd.read_csv(DATA_PATH)
+    fights = fights[fights["Winner"].isin(["Red", "Blue"])]
+    real = pd.read_csv(REAL_TEST_PATH) if REAL_TEST_PATH.exists() else pd.DataFrame()
+    rows = M.build_rows(pd.concat([fights, real], ignore_index=True))
+    data_end = pd.to_datetime(fights["date"]).max()
+    hist = rows[rows["date"] <= data_end]
+    test = M.evaluate(hist)                                  # trained on 2010-2020, tested on 2021-2026
+    data_model = M.train(hist, M.DATA_FEATURES)              # final models: all fights up to March 2026
+    odds_model = M.train(hist, M.ODDS_FEATURES)
+    real_rows = rows[rows["date"] > data_end].copy()
+    if not real_rows.empty:
+        real_rows["p_data"] = M.predict_symmetric(data_model, real_rows, M.DATA_FEATURES)
+        real_rows["p_odds_model"] = M.predict_symmetric(odds_model, real_rows, M.ODDS_FEATURES)
+        real_rows = real_rows.drop_duplicates("fight_id")
+    return hist, test, data_model, odds_model, real_rows
+
+
+def fighter_facts(hist, name, today):
+    """Human-readable numbers behind each factor of the prediction (shown when hovering)."""
+    def num(v, pattern, fallback="n/a"):
+        return pattern.format(v) if pd.notna(v) else fallback
+
+    fights_f = hist[(hist["fighter"] == name) & hist["won"].notna()].sort_values("date")
+    last = fights_f.iloc[-1]
+    s = M.snapshot(hist, name, today)
+    n = len(fights_f)
+    years = (fights_f["date"].iloc[-1] - fights_f["date"].iloc[0]).days / 365.25
+    per_year = f"{n / years:.1f} fights per year" if n > 1 and years >= 1 else f"{n} fight(s) in our data"
+    months_ago = (today - last["date"]).days // 30
+    last_result = "W" if last["won"] == 1 else "L"
+    last_finish = last["finish"] if isinstance(last["finish"], str) else "-"
+    if s["win_streak"] > 0:
+        streak = f"{int(s['win_streak'])} win{'s' if s['win_streak'] > 1 else ''} in a row"
+    else:
+        streak = f"{int(s['lose_streak'])} loss{'es' if s['lose_streak'] > 1 else ''} in a row"
+    stance = history_all.loc[history_all["fighter"] == name].sort_values("date")["stance"].iloc[-1]
+    return {
+        "Age": num(s["age"], "{:.0f} years old"),
+        "Reach": num(s["reach"], "{:.0f} cm"),
+        "Height": num(s["height"], "{:.0f} cm"),
+        "Experience & record": (f"UFC record {int(s['wins'])}-{int(s['losses'])} · "
+                                f"{int(s['rounds'])} UFC rounds · in our data since {fights_f['date'].iloc[0].year}"),
+        "Current form (streaks)": f"{streak} (last: {last_result} vs {last['opponent']})",
+        "Striking": (f"{int(s['wins_ko'])} wins by KO/TKO · {num(s['sig_str'], '{:.1f}')} sig. strikes/min · "
+                     f"{num(s['sig_pct'], '{:.0%}')} accuracy"),
+        "Grappling": (f"{int(s['wins_sub'])} wins by submission · {num(s['td'], '{:.1f}')} takedowns/15 min · "
+                      f"{num(s['sub_att'], '{:.1f}')} sub. attempts/15 min"),
+        "Coming off a KO": (f"Yes – knocked out by {last['opponent']} ({last['date']:%b %Y})"
+                            if s["prev_ko_loss"] else f"No (last fight: {last_result} vs {last['opponent']}, {last_finish})"),
+        "Activity (time since last fight)": (f"last fight {last['date']:%b %Y} ({months_ago} months ago) · {per_year}"),
+        "Stance": stance if isinstance(stance, str) else "n/a",
+    }
+
+
+def confidence_words(p):
+    p = max(p, 1 - p)
+    if p < 0.55:
+        return "a coin flip"
+    if p < 0.65:
+        return "a slight favourite"
+    if p < 0.75:
+        return "a clear favourite"
+    return "a strong favourite"
+
+
+def predict_tab():
+    st.header("🔮 Predict")
+    fighter_a, fighter_b = st.session_state.get("fighter_a"), st.session_state.get("fighter_b")
+    if not fighter_a or not fighter_b or fighter_a == fighter_b:
+        st.info("Choose two different fighters in the 🥊 Fight Analyzer tab.")
+        return
+    st.caption("Uses the two fighters selected in the 🥊 **Fight Analyzer** tab.")
+
+    hist, test, data_model, odds_model, real_rows = load_models()
+    today = pd.Timestamp.today().normalize()
+
+    # ---------- 1. Who would win? ----------
+    st.subheader(f"Who would win: {fighter_a} vs {fighter_b}?")
+    match = M.matchup_rows(hist, fighter_a, fighter_b, today)
+    p_a = float(M.predict_symmetric(data_model, match, M.DATA_FEATURES)[0])
+    p_b = 1 - p_a
+
+    col1, col2 = st.columns(2)
+    col1.metric(f"🔴 {fighter_a}", f"{p_a:.0%}")
+    col2.metric(f"🔵 {fighter_b}", f"{p_b:.0%}")
+    bar = go.Figure()
+    bar.add_trace(go.Bar(y=[""], x=[p_a * 100], orientation="h", marker_color=UFC_RED,
+                         text=f"{fighter_a} {p_a:.0%}", textposition="inside", name=fighter_a))
+    bar.add_trace(go.Bar(y=[""], x=[p_b * 100], orientation="h", marker_color=UFC_BLUE,
+                         text=f"{fighter_b} {p_b:.0%}", textposition="inside", name=fighter_b))
+    bar.update_layout(barmode="stack", height=110, showlegend=False, margin=dict(l=0, r=0, t=0, b=0),
+                      xaxis=dict(visible=False, range=[0, 100]))
+    st.plotly_chart(bar, key="win_bar")
+
+    favourite = fighter_a if p_a >= 0.5 else fighter_b
+    text = f"According to the data model, **{favourite}** is {confidence_words(p_a)} ({max(p_a, p_b):.0%})."
+    weight_a = hist.loc[hist["fighter"] == fighter_a].sort_values("date")["weight_class"].iloc[-1]
+    weight_b = hist.loc[hist["fighter"] == fighter_b].sort_values("date")["weight_class"].iloc[-1]
+    if weight_a != weight_b:
+        text += (f" 🌟 *Dream fight ({weight_a} vs {weight_b}): the model has almost no fights between "
+                 "different weight classes, so it cannot judge the size difference – take it with a pinch of salt.*")
+    insight(text + " This is a probability, not a certainty.")
+
+    # Why? – contribution of each group of factors
+    st.markdown("**Why? What pushes the prediction towards each fighter**")
+    contrib = M.explain(data_model, match.iloc[[0]], M.DATA_FEATURES)
+    contrib = contrib[contrib.abs() > 0.01]
+    if not contrib.empty:
+        facts_a, facts_b = fighter_facts(hist, fighter_a, today), fighter_facts(hist, fighter_b, today)
+        fig = go.Figure()
+        for factor, effect in contrib.items():
+            favoured = fighter_a if effect > 0 else fighter_b
+            hover = (f"<b>{factor}</b><br>"
+                     f"🔴 {fighter_a}: {facts_a.get(factor, '–')}<br>"
+                     f"🔵 {fighter_b}: {facts_b.get(factor, '–')}<br>"
+                     f"<i>→ favours {favoured}</i>")
+            fig.add_trace(go.Bar(x=[effect], y=[factor], orientation="h", showlegend=False,
+                                 marker_color=UFC_RED if effect > 0 else UFC_BLUE,
+                                 hovertext=hover, hoverinfo="text"))
+        fig.update_layout(height=60 + 38 * len(contrib), barmode="overlay",
+                          xaxis_title=f"← favours {fighter_b}   |   favours {fighter_a} →",
+                          hoverlabel=dict(align="left", bgcolor="#1C1C21", font_size=13),
+                          margin=dict(t=10))
+        st.plotly_chart(fig, key="why_chart")
+        st.caption("Each bar = how important the factor is for the model × how different the two fighters are. "
+                   "Hover over (or tap) a bar to see the numbers behind it.")
+        top_a = contrib[contrib > 0].sort_values(ascending=False).index[:2].tolist()
+        top_b = contrib[contrib < 0].sort_values().index[:2].tolist()
+        parts = []
+        if top_a:
+            parts.append(f"**{fighter_a}**'s main edges: {', '.join(t.lower() for t in top_a)}.")
+        if top_b:
+            parts.append(f"**{fighter_b}**'s main edges: {', '.join(t.lower() for t in top_b)}.")
+        st.caption(" ".join(parts) + " Longer bars = bigger influence on the prediction.")
+
+    # ---------- 2. Did this fight really happen? ----------
+    past = hist[(hist["fighter"] == fighter_a) & (hist["opponent"] == fighter_b)].sort_values("date")
+    if not past.empty:
+        st.subheader("📅 This fight really happened")
+        for _, fight in past.iterrows():
+            real_winner = fighter_a if fight["won"] == 1 else fighter_b
+            line = (f"**{fight['date']:%d %b %Y}** – real winner: **{real_winner}** "
+                    f"({fight['finish'] if isinstance(fight['finish'], str) else '-'}).")
+            tested = test[test["fight_id"] == fight["fight_id"]]
+            if not tested.empty:
+                t = tested.iloc[0]
+                # the test table has one row per fight, seen from one of the two fighters
+                sign = 1 if t["fighter"] == fighter_a else -1
+                p_model = t["p_data"] if sign == 1 else 1 - t["p_data"]
+                p_mkt = t["market_prob"] if sign == 1 else 1 - t["market_prob"]
+                ok_model = (p_model > 0.5) == (real_winner == fighter_a)
+                line += (f" The model trained only on 2010–2020 fights gave {fighter_a} **{p_model:.0%}** "
+                         f"{'✅' if ok_model else '❌'}")
+                if pd.notna(p_mkt):
+                    ok_mkt = (p_mkt > 0.5) == (real_winner == fighter_a)
+                    line += f"; the bookmakers gave **{p_mkt:.0%}** {'✅' if ok_mkt else '❌'}."
+            else:
+                line += " This fight was part of the training data (before 2021), so it is not a fair test."
+            st.markdown(line)
+
+    # ---------- 3. Model report card ----------
+    st.subheader("📋 Model report card")
+    st.write("How good is the model? We trained it on fights from **2010–2020** and tested it on "
+             f"**{len(test):,} fights from 2021–2026** that it had never seen.")
+    with_odds = test["market_prob"].notna() & (test["market_prob"] != 0.5)
+    s_data = M.scores(test, "p_data", with_odds)
+    s_mkt = M.scores(test, "market_prob", with_odds)
+    s_both = M.scores(test, "p_odds_model", with_odds)
+    card = pd.DataFrame({
+        "Predictor": ["Our data model", "Bookmakers", "Data + bookmakers"],
+        "Accuracy (%)": [s_data["accuracy"] * 100, s_mkt["accuracy"] * 100, s_both["accuracy"] * 100],
+        "Log loss (lower = better)": [s_data["log_loss"], s_mkt["log_loss"], s_both["log_loss"]],
+    })
+    c1, c2 = st.columns([3, 2])
+    fig = px.bar(card, x="Predictor", y="Accuracy (%)", text_auto=".1f", color="Predictor",
+                 color_discrete_sequence=[UFC_RED, UFC_GREY, UFC_GOLD], range_y=[50, 72])
+    fig.update_layout(showlegend=False, height=330)
+    c1.plotly_chart(fig, key="card_bar")
+    shown = card.copy()
+    shown["Accuracy (%)"] = shown["Accuracy (%)"].round(1)
+    shown["Log loss (lower = better)"] = shown["Log loss (lower = better)"].round(3)
+    c2.dataframe(shown, hide_index=True)
+    c2.caption(f"Compared on the {s_mkt['fights']:,} test fights with betting odds. "
+               "Log loss also rewards being confident only when it is right.")
+
+    by_year = test[with_odds].assign(year=test["date"].dt.year)
+    yearly = pd.DataFrame({
+        "Our data model": by_year.groupby("year").apply(lambda t: ((t["p_data"] > .5) == (t["won"] == 1)).mean()),
+        "Bookmakers": by_year.groupby("year").apply(lambda t: ((t["market_prob"] > .5) == (t["won"] == 1)).mean()),
+        "Data + bookmakers": by_year.groupby("year").apply(lambda t: ((t["p_odds_model"] > .5) == (t["won"] == 1)).mean()),
+    }) * 100
+    fig = px.line(yearly, markers=True, color_discrete_sequence=[UFC_RED, UFC_GREY, UFC_GOLD],
+                  labels={"value": "Accuracy (%)", "year": "Year", "variable": ""})
+    fig.update_layout(height=320, legend=dict(orientation="h", y=1.15))
+    st.plotly_chart(fig, key="card_years")
+    insight(f"Public statistics alone are **not enough to beat the experts**: our data model picks "
+            f"{s_data['accuracy']:.1%} of winners vs {s_mkt['accuracy']:.1%} for the bookmakers, who also know about "
+            "injuries, training camps and styles. But **data + experts together** do slightly better than the "
+            f"experts alone ({s_both['accuracy']:.1%}, and a lower log loss) – the data adds something new.")
+
+    # ---------- Can you trust the percentages? (calibration) ----------
+    st.subheader("🎯 Can you trust the percentages?")
+    st.write("Like a weather forecast: if it says *70% chance of rain*, it should rain 7 days out of 10. "
+             "Here: when the model gives the favourite **70%**, does he really win about 70% of the time?")
+    calib_rows = []
+    for name, col in [("Our data model", "p_data"), ("Bookmakers", "market_prob")]:
+        c = test[with_odds].dropna(subset=[col]).copy()
+        fav_p = np.maximum(c[col], 1 - c[col])                       # chance given to the favourite
+        fav_won = np.where(c[col] >= 0.5, c["won"] == 1, c["won"] == 0)
+        c = pd.DataFrame({"predicted": fav_p * 100, "won": fav_won})
+        c["bin"] = pd.cut(c["predicted"], [50, 55, 60, 65, 70, 75, 80, 101], right=False)
+        g = c.groupby("bin", observed=True).agg(predicted=("predicted", "mean"), actual=("won", "mean"),
+                                                 fights=("won", "size")).reset_index(drop=True)
+        g = g[g["fights"] >= 30]
+        g["actual"] *= 100
+        g["who"] = name
+        calib_rows.append(g)
+    calib = pd.concat(calib_rows)
+    fig = px.line(calib, x="predicted", y="actual", color="who", markers=True, hover_data=["fights"],
+                  color_discrete_map={"Our data model": UFC_RED, "Bookmakers": UFC_GREY},
+                  labels={"predicted": "Chance given to the favourite (%)", "actual": "Favourite really won (%)",
+                          "who": "", "fights": "Fights"})
+    fig.add_shape(type="line", x0=50, y0=50, x1=90, y1=90, line=dict(dash="dash", color="#9A9AA0"))
+    fig.add_annotation(x=86, y=89, text="perfect", showarrow=False, font=dict(color="#9A9AA0"))
+    fig.update_layout(height=380, legend=dict(orientation="h", y=1.12), xaxis_range=[50, 90], yaxis_range=[40, 95])
+    st.plotly_chart(fig, key="calibration")
+    gap = calib.assign(err=(calib["actual"] - calib["predicted"]).abs()).groupby("who")["err"].mean()
+    bias = calib.assign(diff=calib["actual"] - calib["predicted"]).groupby("who")["diff"].mean()
+    model_bias = bias.get("Our data model", 0)
+    text = (f"The closer the dots are to the dashed line, the more you can trust the percentages. On average our model "
+            f"is off by **{gap.get('Our data model', 0):.1f} points** and the bookmakers by "
+            f"**{gap.get('Bookmakers', 0):.1f}** – both are reliable: a *67%* really means about two out of three. ")
+    if model_bias > 1:
+        text += ("Our model is a bit **modest**: when it is confident, its favourites win even more often than it says.")
+    elif model_bias < -1:
+        text += "Our model is a bit **overconfident**: its favourites win a little less often than it says."
+    insight(text)
+
+    # ---------- 4. Real test ----------
+    if not real_rows.empty:
+        st.subheader("🧪 Real test: UFC Fight Night, 4 April 2026")
+        st.write("These 13 fights happened **after** the last date in our data. The models (trained on all fights up "
+                 "to March 2026) predicted them blind; then we checked the real results.")
+        def surname(name):
+            parts = name.split()
+            return " ".join(parts[-2:]) if parts[-1] in {"Jr.", "Jr", "II", "III", "IV"} else parts[-1]
+
+        predictors = [("Our data model", "p_data"), ("Bookmakers", "market_prob"), ("Data + bookmakers", "p_odds_model")]
+        card_rows, table = [], []
+        for _, r in real_rows.sort_values("fight_id").iterrows():
+            a_name, b_name = r["fighter"], r["opponent"]
+            winner = a_name if r["won"] == 1 else b_name
+            loser = b_name if winner == a_name else a_name
+            label = f"{surname(winner)} def. {surname(loser)}"
+            result = f"{winner} ({r['finish']}, R{int(r['finish_round'])})"
+            row_hits, row_text, row_hover, row_table = [], [], [], {"Fight": f"{a_name} vs {b_name}"}
+            for col_name, col in predictors:
+                p = r[col]
+                pick = a_name if p > 0.5 else b_name
+                ok = pick == winner
+                row_hits.append(1 if ok else 0)
+                row_text.append(f"{'✓' if ok else '✗'} {max(p, 1 - p):.0%}")
+                row_hover.append(f"<b>{col_name}</b><br>picked {pick} ({max(p, 1 - p):.0%})<br>real winner: {result}")
+                row_table[col_name] = f"{pick} ({max(p, 1 - p):.0%}) {'✅' if ok else '❌'}"
+            row_table["Real winner"] = result
+            card_rows.append((label, row_hits, row_text, row_hover))
+            table.append(row_table)
+        table = pd.DataFrame(table)
+        hits = {c: table[c].str.endswith("✅").sum() for c, _ in predictors}
+
+        columns = [f"{c}<br><b>{hits[c]}/13</b>" for c, _ in predictors]
+        fig = go.Figure(go.Heatmap(
+            z=[r[1] for r in card_rows], x=columns, y=[r[0] for r in card_rows],
+            text=[r[2] for r in card_rows], texttemplate="%{text}", textfont=dict(size=14, color="white"),
+            customdata=[r[3] for r in card_rows], hovertemplate="%{customdata}<extra></extra>",
+            colorscale=[[0, UFC_RED], [1, "#1E9E57"]], zmin=0, zmax=1, showscale=False, xgap=4, ygap=4))
+        fig.update_layout(height=60 + 34 * len(card_rows), margin=dict(t=10, l=10, r=10),
+                          yaxis=dict(autorange="reversed"), xaxis=dict(side="top"))
+        st.plotly_chart(fig, key="real_test_grid")
+        st.caption("Green = correct pick, red = wrong pick. The % is how sure each predictor was. "
+                   "Hover over (or tap) a square for details.")
+        with st.expander("See every prediction"):
+            st.dataframe(table, hide_index=True)
+        only_data = table[table["Our data model"].str.endswith("✅") & table["Bookmakers"].str.endswith("❌")]
+        text = (f"On a real event the bookmakers got {hits['Bookmakers']}/13 and our data model "
+                f"{hits['Our data model']}/13 – consistent with the report card. ")
+        if not only_data.empty:
+            text += ("Our data model was the only one to call: " + ", ".join(
+                only_data["Real winner"].str.split(" \\(").str[0]) + ". ")
+        text += "13 fights is a tiny sample: it is a nice check, not proof."
+        insight(text)
+        st.caption("Real results: Sherdog, UFC Fight Night 272 (4 April 2026).")
+
+    # ---------- Beat the model (mini-game) ----------
+    st.subheader("🎮 Beat the model")
+    st.write("Five real UFC fights from 2021–2026. Pick the winners, then see if you beat the model and the bookmakers.")
+    pool = test[with_odds]
+    if "game_ids" not in st.session_state or st.button("🎲 New fights", key="new_round"):
+        st.session_state["game_ids"] = pool.sample(5)["fight_id"].tolist()
+    game = pool.set_index("fight_id").loc[st.session_state["game_ids"]]
+
+    with st.form("beat_the_model"):
+        picks = {}
+        for fid, r in game.iterrows():
+            picks[fid] = st.radio(f"**{r['fighter']}** vs **{r['opponent']}** · {r['weight_class']} · {r['date']:%b %Y}",
+                                  [r["fighter"], r["opponent"]], index=None, horizontal=True, key=f"pick_{fid}")
+        submitted = st.form_submit_button("🥊 Reveal the results")
+
+    if submitted:
+        if any(p is None for p in picks.values()):
+            st.warning("Pick a winner in every fight first.")
+        else:
+            rows_out, you, model_hits, mkt_hits = [], 0, 0, 0
+            for fid, r in game.iterrows():
+                winner = r["fighter"] if r["won"] == 1 else r["opponent"]
+                model_pick = r["fighter"] if r["p_data"] >= 0.5 else r["opponent"]
+                mkt_pick = r["fighter"] if r["market_prob"] >= 0.5 else r["opponent"]
+                you += picks[fid] == winner
+                model_hits += model_pick == winner
+                mkt_hits += mkt_pick == winner
+                rows_out.append({"Fight": f"{r['fighter']} vs {r['opponent']}",
+                                 "You": f"{'✅' if picks[fid] == winner else '❌'} {picks[fid]}",
+                                 "Model": f"{'✅' if model_pick == winner else '❌'} {model_pick}",
+                                 "Bookmakers": f"{'✅' if mkt_pick == winner else '❌'} {mkt_pick}",
+                                 "Winner": f"{winner} ({r['finish'] if isinstance(r['finish'], str) else '-'})"})
+            k1, k2, k3 = st.columns(3)
+            k1.metric("🧑 You", f"{you}/5")
+            k2.metric("🤖 Model", f"{model_hits}/5")
+            k3.metric("💼 Bookmakers", f"{mkt_hits}/5")
+            if you > max(model_hits, mkt_hits):
+                st.success("🏆 You beat the model AND the bookmakers!")
+            elif you >= model_hits:
+                st.info("🤝 You matched or beat the model. Try another round!")
+            else:
+                st.error("🤖 The model wins this round. Press **New fights** for a rematch.")
+            st.dataframe(pd.DataFrame(rows_out), hide_index=True)
+
+
 with tab_predict:
-    st.info("🚧 Coming soon: win probability from a machine learning model vs the bookmakers.")
+    predict_tab()
 
 with tab_simulate:
     st.info("🚧 Coming soon: simulate the fight 10,000 times.")
